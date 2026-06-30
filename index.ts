@@ -24,6 +24,10 @@ import {
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import zulipInit from "zulip-js";
+import fetch from "node-fetch";
+import { writeFile, mkdir } from "node:fs/promises";
+import { join, basename } from "node:path";
+import { tmpdir } from "node:os";
 
 // Type definitions for tool arguments
 interface ListChannelsArgs {
@@ -53,6 +57,17 @@ interface GetChannelHistoryArgs {
   topic: string;
   limit?: number;
   anchor?: string;
+}
+
+interface GetDirectMessagesArgs {
+  users?: string[];
+  limit?: number;
+  anchor?: string;
+}
+
+interface DownloadAttachmentArgs {
+  file_path: string;
+  output_dir?: string;
 }
 
 interface GetTopicsArgs {
@@ -182,6 +197,35 @@ const getChannelHistoryTool: Tool = {
   },
 };
 
+const getDirectMessagesTool: Tool = {
+  name: "zulip_get_direct_messages",
+  description:
+    "Get recent direct (private) messages. Optionally filter to a conversation with one or more specific users; omit users to retrieve all direct messages.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      users: {
+        type: "array",
+        items: {
+          type: "string",
+        },
+        description:
+          "Email addresses or user IDs of the other participant(s) in the direct message conversation. Omit to retrieve all direct messages.",
+      },
+      limit: {
+        type: "number",
+        description: "Number of messages to retrieve (default 20)",
+        default: 20,
+      },
+      anchor: {
+        type: "string",
+        description: "Message ID to start from (default 'newest')",
+        default: "newest",
+      },
+    },
+  },
+};
+
 const getTopicsTool: Tool = {
   name: "zulip_get_topics",
   description: "Get topics in a channel (stream)",
@@ -221,10 +265,40 @@ const getUsersTool: Tool = {
   },
 };
 
+const downloadAttachmentTool: Tool = {
+  name: "zulip_download_attachment",
+  description:
+    "Download a file attachment from a Zulip message to local disk, using the configured API credentials. Pass the upload path or URL exactly as it appears in the message content (e.g. '/user_uploads/2/ab/xYz/report.pdf').",
+  inputSchema: {
+    type: "object",
+    properties: {
+      file_path: {
+        type: "string",
+        description:
+          "The attachment path or URL from the message content. Accepts a relative path like '/user_uploads/...' or a full https URL.",
+      },
+      output_dir: {
+        type: "string",
+        description:
+          "Directory to save the downloaded file into. Defaults to the ZULIP_DOWNLOAD_DIR env var, or the system temp directory.",
+      },
+    },
+    required: ["file_path"],
+  },
+};
+
 class ZulipClient {
   private client: any;
-  
+  private email: string;
+  private apiKey: string;
+  private baseUrl: string;
+
   constructor(config: any) {
+    this.email = config.username;
+    this.apiKey = config.apiKey;
+    // Normalize the realm to a base origin (strip any trailing /api or slash)
+    // so we can build absolute upload URLs from relative message paths.
+    this.baseUrl = String(config.realm).replace(/\/+$/, "").replace(/\/api$/, "");
     this.initClient(config);
   }
   
@@ -320,7 +394,8 @@ class ZulipClient {
       ];
       
       const params = {
-        narrow: JSON.stringify(narrow),
+        // zulip-js JSON-stringifies the narrow itself, so pass the array as-is.
+        narrow: narrow,
         num_before: Math.floor(limit / 2),
         num_after: Math.floor(limit / 2),
         anchor: anchor,
@@ -329,6 +404,59 @@ class ZulipClient {
       return await this.client.messages.retrieve(params);
     } catch (error) {
       console.error("Error getting messages:", error);
+      throw error;
+    }
+  }
+
+  // Resolve a mix of numeric user IDs and email addresses to integer user IDs.
+  // Zulip's "dm" narrow operator requires integer user IDs in its operand.
+  private async resolveUserIds(users: string[]): Promise<number[]> {
+    const needsLookup = users.some((u) => !/^\d+$/.test(u.trim()));
+    let membersByEmail: Map<string, number> | undefined;
+
+    if (needsLookup) {
+      const usersResponse = await this.getUsers();
+      membersByEmail = new Map(
+        (usersResponse.members || []).map((m: any) => [
+          String(m.email).toLowerCase(),
+          m.user_id,
+        ])
+      );
+    }
+
+    return users.map((raw) => {
+      const u = raw.trim();
+      if (/^\d+$/.test(u)) {
+        return parseInt(u, 10);
+      }
+      const id = membersByEmail?.get(u.toLowerCase());
+      if (id === undefined) {
+        throw new Error(`Could not resolve user "${raw}" to a Zulip user ID`);
+      }
+      return id;
+    });
+  }
+
+  async getDirectMessages(users?: string[], limit = 20, anchor = "newest") {
+    try {
+      // Narrow to direct messages. If specific users are provided, scope to
+      // that conversation; otherwise return all direct messages.
+      const narrow =
+        users && users.length > 0
+          ? [{ operator: "dm", operand: await this.resolveUserIds(users) }]
+          : [{ operator: "is", operand: "dm" }];
+
+      const params = {
+        // zulip-js JSON-stringifies the narrow itself, so pass the array as-is.
+        narrow: narrow,
+        num_before: limit,
+        num_after: 0,
+        anchor: anchor,
+      };
+
+      return await this.client.messages.retrieve(params);
+    } catch (error) {
+      console.error("Error getting direct messages:", error);
       throw error;
     }
   }
@@ -357,6 +485,61 @@ class ZulipClient {
       return await this.client.users.retrieve();
     } catch (error) {
       console.error("Error getting users:", error);
+      throw error;
+    }
+  }
+
+  async downloadAttachment(filePath: string, outputDir?: string) {
+    try {
+      // Build an absolute URL. Accept either a full URL or a realm-relative
+      // upload path (e.g. "/user_uploads/...") as found in message content.
+      const url = /^https?:\/\//i.test(filePath)
+        ? filePath
+        : `${this.baseUrl}/${filePath.replace(/^\/+/, "")}`;
+
+      // Zulip's /user_uploads endpoint requires the same API auth as the
+      // REST API: HTTP Basic with email:apiKey.
+      const auth = Buffer.from(`${this.email}:${this.apiKey}`).toString(
+        "base64"
+      );
+
+      const response = await fetch(url, {
+        headers: { Authorization: `Basic ${auth}` },
+        redirect: "follow",
+      });
+
+      if (!response.ok) {
+        throw new Error(
+          `Failed to download attachment (HTTP ${response.status} ${response.statusText}) from ${url}`
+        );
+      }
+
+      const arrayBuffer = await response.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+
+      const dir =
+        outputDir || process.env.ZULIP_DOWNLOAD_DIR || tmpdir();
+      await mkdir(dir, { recursive: true });
+
+      // Derive a safe filename from the URL path's last segment.
+      const rawName = decodeURIComponent(
+        basename(new URL(url).pathname) || "attachment"
+      );
+      const safeName = rawName.replace(/[/\\]/g, "_") || "attachment";
+      const savedPath = join(dir, safeName);
+
+      await writeFile(savedPath, buffer);
+
+      return {
+        saved_path: savedPath,
+        filename: safeName,
+        content_type:
+          response.headers.get("content-type") || "application/octet-stream",
+        size_bytes: buffer.length,
+        source_url: url,
+      };
+    } catch (error) {
+      console.error("Error downloading attachment:", error);
       throw error;
     }
   }
@@ -484,6 +667,18 @@ async function main() {
             };
           }
 
+          case "zulip_get_direct_messages": {
+            const args = request.params.arguments as unknown as GetDirectMessagesArgs;
+            const response = await zulipClient.getDirectMessages(
+              args.users,
+              args.limit,
+              args.anchor
+            );
+            return {
+              content: [{ type: "text", text: JSON.stringify(response) }],
+            };
+          }
+
           case "zulip_get_topics": {
             const args = request.params.arguments as unknown as GetTopicsArgs;
             if (args.channel_id === undefined) {
@@ -508,6 +703,20 @@ async function main() {
 
           case "zulip_get_users": {
             const response = await zulipClient.getUsers();
+            return {
+              content: [{ type: "text", text: JSON.stringify(response) }],
+            };
+          }
+
+          case "zulip_download_attachment": {
+            const args = request.params.arguments as unknown as DownloadAttachmentArgs;
+            if (!args.file_path) {
+              throw new Error("Missing required argument: file_path");
+            }
+            const response = await zulipClient.downloadAttachment(
+              args.file_path,
+              args.output_dir
+            );
             return {
               content: [{ type: "text", text: JSON.stringify(response) }],
             };
@@ -541,9 +750,11 @@ async function main() {
         sendDirectMessageTool,
         addReactionTool,
         getChannelHistoryTool,
+        getDirectMessagesTool,
         getTopicsTool,
         subscribeToChannelTool,
         getUsersTool,
+        downloadAttachmentTool,
       ],
     };
   });

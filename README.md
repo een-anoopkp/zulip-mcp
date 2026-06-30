@@ -44,21 +44,37 @@ MCP Server for the Zulip API, enabling AI assistants like Claude to interact wit
      - `anchor` (string, default: "newest"): Message ID to start from
    - Returns: List of messages with their content and metadata
 
-6. `zulip_get_topics`
+6. `zulip_get_direct_messages`
+   - Get recent direct (private) messages, optionally filtered to a conversation with one or more specific users
+   - Optional inputs:
+     - `users` (string[]): Email addresses or user IDs of the other participant(s). Omit to retrieve all direct messages
+     - `limit` (number, default: 20): Number of messages to retrieve
+     - `anchor` (string, default: "newest"): Message ID to start from
+   - Returns: List of direct messages with their content and metadata
+
+7. `zulip_get_topics`
    - Get topics in a channel (stream)
    - Required inputs:
      - `channel_id` (number): The ID of the stream
    - Returns: List of topics in the stream
 
-7. `zulip_subscribe_to_channel`
+8. `zulip_subscribe_to_channel`
    - Subscribe the bot to a channel (stream)
    - Required inputs:
      - `channel_name` (string): The name of the stream to subscribe to
    - Returns: Subscription confirmation
 
-8. `zulip_get_users`
+9. `zulip_get_users`
    - Get list of users in the Zulip organization
    - Returns: List of users with their basic information
+
+10. `zulip_download_attachment`
+    - Download a file attachment from a message to local disk, using the configured API credentials
+    - Required inputs:
+      - `file_path` (string): The attachment path or URL as it appears in the message content (e.g. `/user_uploads/2/ab/xYz/report.pdf`), or a full https URL
+    - Optional inputs:
+      - `output_dir` (string): Directory to save into. Defaults to the `ZULIP_DOWNLOAD_DIR` env var, or the system temp directory
+    - Returns: Saved file path, filename, content type, size, and source URL
 
 ## Setup
 
